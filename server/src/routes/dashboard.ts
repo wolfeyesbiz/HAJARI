@@ -11,7 +11,13 @@ dashboardRouter.get(
   '/',
   ah(async (req, res) => {
     const u = req.user!;
-    const dept = u.role === 'admin' ? null : u.department_id;
+    // Admins may drill into a department/class/subject. HODs are always pinned to
+    // their department; teachers are pinned to the classes they are assigned.
+    const requestedDept = req.query.department_id ? Number(req.query.department_id) : null;
+    let classId = req.query.class_id ? Number(req.query.class_id) : null;
+    let subjectId = req.query.subject_id ? Number(req.query.subject_id) : null;
+    if (u.role !== 'admin' && requestedDept && requestedDept !== u.department_id) throw forbidden('You may only view your own department.');
+    const dept = u.role === 'admin' ? requestedDept : u.department_id;
     const today = todayISO();
 
     if (u.role === 'student' && u.student_id) {
@@ -51,6 +57,15 @@ dashboardRouter.get(
       return res.json({ role: 'staff', monthly: rows, today });
     }
 
+    if (u.role === 'teacher') {
+      const assignment = await q<{ class_id: number; subject_id: number }>(`SELECT class_id, subject_id FROM teacher_assignments WHERE teacher_user_id=$1 AND active`, [u.id]);
+      if (!assignment.length) throw forbidden('You do not have an active class assignment.');
+      if (!classId) { classId = Number(assignment[0].class_id); subjectId = Number(assignment[0].subject_id); }
+      if (!subjectId || !assignment.some(a => Number(a.class_id) === classId && Number(a.subject_id) === subjectId)) throw forbidden('You may only view your assigned classes and subjects.');
+    }
+    const filterClass = classId || null;
+    const filterSubject = subjectId || null;
+
     const totals = await one<{
       students: number;
       staff: number;
@@ -58,11 +73,11 @@ dashboardRouter.get(
       non_teaching: number;
     }>(
       `SELECT
-        (SELECT count(*)::int FROM students s JOIN departments d ON d.id=s.department_id WHERE s.active AND ($1::int IS NULL OR s.department_id=$1)) AS students,
+        (SELECT count(*)::int FROM students s JOIN departments d ON d.id=s.department_id WHERE s.active AND ($1::int IS NULL OR s.department_id=$1) AND ($2::int IS NULL OR s.class_id=$2)) AS students,
         (SELECT count(*)::int FROM staff sf JOIN departments d ON d.id=sf.department_id WHERE sf.employment_status='active' AND ($1::int IS NULL OR sf.department_id=$1)) AS staff,
         (SELECT count(*)::int FROM staff sf WHERE sf.employment_status='active' AND sf.employment_type='teaching' AND ($1::int IS NULL OR sf.department_id=$1)) AS teaching,
         (SELECT count(*)::int FROM staff sf WHERE sf.employment_status='active' AND sf.employment_type='non_teaching' AND ($1::int IS NULL OR sf.department_id=$1)) AS non_teaching`,
-      [dept],
+      [dept, filterClass],
     );
 
     const dayStats = await one<{
@@ -77,11 +92,11 @@ dashboardRouter.get(
     }>(
       `SELECT
         COALESCE((SELECT count(*)::int FROM student_attendance sa JOIN attendance_sessions a ON a.id=sa.session_id
-                   WHERE a.session_date=$1 AND sa.status='present' AND ($2::int IS NULL OR a.department_id=$2)),0) AS student_present,
+                   WHERE a.session_date=$1 AND sa.status='present' AND ($2::int IS NULL OR a.department_id=$2) AND ($3::int IS NULL OR a.class_id=$3) AND ($4::int IS NULL OR a.subject_id=$4)),0) AS student_present,
         COALESCE((SELECT count(*)::int FROM student_attendance sa JOIN attendance_sessions a ON a.id=sa.session_id
-                   WHERE a.session_date=$1 AND sa.status='absent' AND ($2::int IS NULL OR a.department_id=$2)),0) AS student_absent,
+                   WHERE a.session_date=$1 AND sa.status='absent' AND ($2::int IS NULL OR a.department_id=$2) AND ($3::int IS NULL OR a.class_id=$3) AND ($4::int IS NULL OR a.subject_id=$4)),0) AS student_absent,
         COALESCE((SELECT count(*)::int FROM student_attendance sa JOIN attendance_sessions a ON a.id=sa.session_id
-                   WHERE a.session_date=$1 AND sa.status='leave' AND ($2::int IS NULL OR a.department_id=$2)),0) AS student_leave,
+                   WHERE a.session_date=$1 AND sa.status='leave' AND ($2::int IS NULL OR a.department_id=$2) AND ($3::int IS NULL OR a.class_id=$3) AND ($4::int IS NULL OR a.subject_id=$4)),0) AS student_leave,
         COALESCE((SELECT count(*)::int FROM staff_attendance sa JOIN attendance_sessions a ON a.id=sa.session_id
                    WHERE a.session_date=$1 AND sa.status='present' AND ($2::int IS NULL OR a.department_id=$2)),0) AS staff_present,
         COALESCE((SELECT count(*)::int FROM staff_attendance sa JOIN attendance_sessions a ON a.id=sa.session_id
@@ -91,7 +106,7 @@ dashboardRouter.get(
         COALESCE((SELECT count(*)::int FROM staff_attendance sa JOIN attendance_sessions a ON a.id=sa.session_id
                    WHERE a.session_date=$1 AND sa.status='half_day' AND ($2::int IS NULL OR a.department_id=$2)),0) AS staff_half,
         COALESCE((SELECT count(*)::int FROM attendance_sessions a WHERE a.session_date=$1 AND ($2::int IS NULL OR a.department_id=$2)),0) AS sessions`,
-      [today, dept],
+      [today, dept, filterClass, filterSubject],
     );
 
     const deptStats = await q(
@@ -156,13 +171,13 @@ dashboardRouter.get(
            JOIN classes c ON c.id=s.class_id
            JOIN student_attendance sa ON sa.student_id=s.id
            JOIN attendance_sessions a ON a.id=sa.session_id
-          WHERE s.active AND ($1::int IS NULL OR s.department_id=$1)
+          WHERE s.active AND ($1::int IS NULL OR s.department_id=$1) AND ($2::int IS NULL OR s.class_id=$2) AND ($3::int IS NULL OR a.subject_id=$3)
           GROUP BY s.id, s.roll_no, s.full_name, c.name, c.section
        ) low
        WHERE percentage < 75
        ORDER BY percentage ASC, roll_no
        LIMIT 10`,
-      [dept],
+      [dept, filterClass, filterSubject],
     );
 
     const pendingCorrections = await one<{ n: number }>(
@@ -198,6 +213,7 @@ dashboardRouter.get(
       pending_corrections: pendingCorrections?.n ?? 0,
       week_trend: weekTrend,
       sms_stats: smsStats,
+      filters: { department_id: dept, class_id: filterClass, subject_id: filterSubject },
     });
   }),
 );

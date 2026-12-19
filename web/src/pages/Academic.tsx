@@ -1,0 +1,29 @@
+import { useState } from 'react';
+import { useAuth } from '../lib/auth';
+import { api, toast, useOnce } from '../lib/api';
+import { EmptyState, Spinner } from '../components/ui';
+import { PageHeader } from '../components/AppShell';
+
+type ClassRow = { id: number; name: string; section: string; semester: number; academic_year: string; department_id: number; department_code: string };
+const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+export function AcademicPage() {
+  const { me } = useAuth();
+  const classes = useOnce(() => api<{ classes: ClassRow[] }>('/classes'));
+  const subjects = useOnce(() => api<{ subjects: Array<{ id: number; code: string; name: string; department_id: number }> }>('/subjects'));
+  const teachers = useOnce(() => api<{ users: Array<{ id: number; full_name: string; department_id: number | null }> }>('/people/teachers'));
+  const [classId, setClassId] = useState('');
+  const timetable = useOnce(() => classId ? api<{ entries: Array<{ id: number; weekday: number; period_no: number; subject_code: string; teacher_name: string | null }> }>(`/academic/timetable?class_id=${classId}`) : Promise.resolve({ entries: [] }), [classId]);
+  const [entry, setEntry] = useState({ subject_id: '', teacher_user_id: '', weekday: '1', period_no: '1' });
+  const [nextYear, setNextYear] = useState('2027-28');
+  const selected = (classes.data?.classes ?? []).find(c => String(c.id) === classId);
+  const scopedSubjects = (subjects.data?.subjects ?? []).filter(s => !selected || s.department_id === selected.department_id);
+  const scopedTeachers = (teachers.data?.users ?? []).filter(u => !selected || u.department_id === selected.department_id);
+  async function addEntry() { try { await api('/academic/timetable', { json: { class_id: Number(classId), subject_id: Number(entry.subject_id), teacher_user_id: entry.teacher_user_id ? Number(entry.teacher_user_id) : null, weekday: Number(entry.weekday), period_no: Number(entry.period_no) } }); toast.success('Timetable entry saved.'); timetable.reload(); } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not save timetable.'); } }
+  async function remove(id: number) { try { await api(`/academic/timetable/${id}`, { method: 'DELETE' }); timetable.reload(); } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not remove entry.'); } }
+  async function promote() { if (!selected || !confirm(`Promote all active ${selected.department_code} classes to ${nextYear}? Final-year classes will be marked inactive.`)) return; try { const r = await api<{ promoted_classes: number; graduated_classes: number }>('/academic/promote', { json: { department_id: selected.department_id, next_academic_year: nextYear } }); toast.success(`${r.promoted_classes} class(es) promoted; ${r.graduated_classes} final-year class(es) graduated.`); classes.reload(); setClassId(''); } catch (e) { toast.error(e instanceof Error ? e.message : 'Promotion failed.'); } }
+  return <><PageHeader title="Academic setup" subtitle="Build department timetables and roll the four-year cohort forward." />
+    <div className="card p-4"><div className="flex flex-wrap items-end gap-2"><div><label className="mb-1 block text-xs muted">Class</label><select className="input" value={classId} onChange={e => setClassId(e.target.value)}><option value="">Choose class</option>{(classes.data?.classes ?? []).map(c => <option key={c.id} value={c.id}>Year {Math.ceil(c.semester / 2)} · {c.name} {c.section} · {c.academic_year}</option>)}</select></div><button className="btn-ghost" disabled={!selected} onClick={() => void promote()}>Roll department to next year</button><input className="input w-28" value={nextYear} onChange={e => setNextYear(e.target.value)} aria-label="Next academic year" /></div><p className="mt-2 text-xs muted">Promotion advances semesters by one academic year and makes final-year classes inactive. Past attendance remains available.</p></div>
+    {classId && <div className="mt-4 grid gap-4 lg:grid-cols-2"><div className="card p-4"><h2 className="font-semibold">Add timetable slot</h2><div className="mt-3 grid gap-2 sm:grid-cols-2"><select className="input" value={entry.subject_id} onChange={e => setEntry({...entry, subject_id:e.target.value})}><option value="">Subject</option>{scopedSubjects.map(s => <option key={s.id} value={s.id}>{s.code} · {s.name}</option>)}</select><select className="input" value={entry.teacher_user_id} onChange={e => setEntry({...entry, teacher_user_id:e.target.value})}><option value="">Teacher (optional)</option>{scopedTeachers.map(t => <option key={t.id} value={t.id}>{t.full_name}</option>)}</select><select className="input" value={entry.weekday} onChange={e => setEntry({...entry, weekday:e.target.value})}>{days.map((d,i) => <option key={d} value={i+1}>{d}</option>)}</select><select className="input" value={entry.period_no} onChange={e => setEntry({...entry, period_no:e.target.value})}>{[1,2,3,4,5,6,7,8].map(p => <option key={p} value={p}>Period {p}</option>)}</select></div><button className="btn-primary mt-3" onClick={() => void addEntry()} disabled={!entry.subject_id}>Save slot</button></div><div className="card p-4"><h2 className="font-semibold">Current timetable</h2>{timetable.loading ? <Spinner /> : timetable.data?.entries.length ? <div className="mt-2 space-y-2">{timetable.data.entries.map(e => <div key={e.id} className="flex items-center gap-2 border-b py-2 text-sm" style={{borderColor:'var(--border)'}}><span className="font-medium">{days[e.weekday-1]} · P{e.period_no}</span><span>{e.subject_code}</span><span className="muted">{e.teacher_name ?? 'Teacher not assigned'}</span><button className="ml-auto text-xs text-red-600" onClick={() => void remove(e.id)}>Remove</button></div>)}</div> : <EmptyState title="No timetable slots yet" />}</div></div>}
+  </>;
+}

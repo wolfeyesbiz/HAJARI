@@ -11,6 +11,7 @@ import { departmentsRouter, classesRouter, subjectsRouter, periodsRouter, assign
 import { peopleRouter } from './routes/people.js';
 import { attendanceRouter } from './routes/attendance.js';
 import { dashboardRouter } from './routes/dashboard.js';
+import { academicRouter } from './routes/academic.js';
 import { smsRouter } from './routes/smsAdmin.js';
 import { reportsRouter, REPORT_LIST } from './routes/reports.js';
 import { startOutboxWorker, stopOutboxWorker } from './services/sms.js';
@@ -74,6 +75,7 @@ export async function createApp() {
   app.use('/api/people', peopleRouter);
   app.use('/api/attendance', attendanceRouter);
   app.use('/api/dashboard', dashboardRouter);
+  app.use('/api/academic', academicRouter);
   app.use('/api/sms', smsRouter);
   app.use('/api/reports', reportsRouter);
   app.get('/api/report-catalog', requireAuth, (_req, res) => res.json({ reports: REPORT_LIST }));
@@ -113,4 +115,4 @@ if (isDirectRun) {
       console.error('[attendease] failed to start', err);
       process.exit(1);
     });
-}   
+}

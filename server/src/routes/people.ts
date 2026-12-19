@@ -12,6 +12,7 @@ export const peopleRouter = Router();
 peopleRouter.use(requireAuth);
 
 const studentCsvUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } }).single('file');
+const staffCsvUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } }).single('file');
 
 /* ------------------------------- Students ------------------------------- */
 
@@ -119,6 +120,49 @@ peopleRouter.patch(
   }),
 );
 
+const staffCsvUploadMiddleware: RequestHandler = (req, res, next) => {
+  staffCsvUpload(req, res, (err: unknown) => {
+    if (err) return next(badRequest('Could not read the uploaded staff CSV (maximum 5 MB).'));
+    next();
+  });
+};
+
+peopleRouter.post('/staff/import-csv', requireRole('admin', 'hod'), staffCsvUploadMiddleware, ah(async (req, res) => {
+  if (!req.file) throw badRequest('Choose a CSV file to upload.');
+  const departmentId = Number(req.body.department_id);
+  if (!Number.isInteger(departmentId) || departmentId <= 0) throw badRequest('Choose a valid department.');
+  if (req.user!.role === 'hod' && departmentId !== req.user!.department_id) throw badRequest('You may only replace staff in your department.');
+  const department = await one<{ id: number }>('SELECT id FROM departments WHERE id=$1', [departmentId]);
+  if (!department) throw notFound('Department not found.');
+  let csv: string[][];
+  try { csv = parseCsv(req.file.buffer, { bom: true, skip_empty_lines: true, trim: true, max_record_size: 20_000 }); } catch { throw badRequest('CSV formatting is invalid.'); }
+  if (csv.length < 2 || csv.length > 2001) throw badRequest('CSV needs a header and 1–2,000 staff rows.');
+  const headers = csv[0].map(v => v.trim().toLowerCase().replace(/[\s-]+/g, '_'));
+  const col = (...names: string[]) => headers.findIndex(h => names.includes(h));
+  const columns = { staff_code: col('staff_code', 'employee_id', 'faculty_id', 'id'), full_name: col('full_name', 'name'), designation: col('designation', 'role'), email: col('email'), phone: col('phone', 'mobile'), employment_type: col('employment_type', 'type') };
+  if (columns.staff_code < 0 || columns.full_name < 0 || columns.designation < 0) throw badRequest('CSV needs staff_code, full_name and designation columns.');
+  const rows = csv.slice(1).map((cells, i) => {
+    const value = (n: number) => n < 0 ? '' : String(cells[n] ?? '').trim();
+    const row = { staff_code: value(columns.staff_code), full_name: value(columns.full_name), designation: value(columns.designation), email: value(columns.email), phone: value(columns.phone), employment_type: value(columns.employment_type) || 'teaching' };
+    if (row.staff_code.length < 2 || row.full_name.length < 2 || row.designation.length < 2 || !['teaching', 'non_teaching'].includes(row.employment_type)) throw badRequest(`CSV row ${i + 2} is invalid.`);
+    return row;
+  });
+  if (new Set(rows.map(r => r.staff_code.toUpperCase())).size !== rows.length) throw badRequest('CSV contains duplicate staff codes.');
+  const codes = rows.map(r => r.staff_code.toUpperCase());
+  const conflicts = await q<{ staff_code: string }>('SELECT staff_code FROM staff WHERE upper(staff_code)=ANY($1::text[]) AND department_id<>$2', [codes, departmentId]);
+  if (conflicts.length) throw conflict(`Staff code ${conflicts[0].staff_code} belongs to another department.`);
+  const before = await one<{ count: number }>('SELECT count(*)::int AS count FROM staff WHERE department_id=$1 AND employment_status=\'active\'', [departmentId]);
+  await tx(async t => {
+    await t.q('DELETE FROM staff WHERE department_id=$1 AND is_demo=TRUE', [departmentId]);
+    await t.q('UPDATE staff SET employment_status=\'inactive\' WHERE department_id=$1 AND is_demo=FALSE', [departmentId]);
+    for (const row of rows) await t.q(`INSERT INTO staff (staff_code,full_name,designation,department_id,phone,email,employment_type,employment_status,is_demo)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,'active',FALSE)
+      ON CONFLICT (staff_code) DO UPDATE SET full_name=EXCLUDED.full_name, designation=EXCLUDED.designation, phone=EXCLUDED.phone, email=EXCLUDED.email, employment_type=EXCLUDED.employment_type, employment_status='active', is_demo=FALSE`, [row.staff_code, row.full_name, row.designation, departmentId, row.phone || null, row.email || null, row.employment_type]);
+  });
+  await audit({ actorUserId: req.user!.id, action: 'staff.import', entity: 'departments', entityId: departmentId, after: { imported: rows.length, previous_active: Number(before?.count ?? 0) }, req });
+  res.status(201).json({ imported: rows.length, replaced: Number(before?.count ?? 0) });
+}));
+
 const studentCsvRowSchema = z.object({
   roll_no: z.string().trim().min(2).max(30),
   full_name: z.string().trim().min(2).max(120),
@@ -135,7 +179,7 @@ const studentCsvUploadMiddleware: RequestHandler = (req, res, next) => {
   });
 };
 
-peopleRouter.post('/students/import-csv', requireRole('admin'), studentCsvUploadMiddleware, ah(async (req, res) => {
+peopleRouter.post('/students/import-csv', requireRole('admin', 'hod'), studentCsvUploadMiddleware, ah(async (req, res) => {
   if (!req.file) throw badRequest('Choose a CSV file to upload.');
   const classId = Number(req.body.class_id);
   if (!Number.isInteger(classId) || classId <= 0) throw badRequest('Choose a valid class for this import.');
@@ -143,6 +187,7 @@ peopleRouter.post('/students/import-csv', requireRole('admin'), studentCsvUpload
     'SELECT department_id, semester, section FROM classes WHERE id=$1', [classId],
   );
   if (!cls) throw notFound('Class not found.');
+  if (req.user!.role === 'hod' && Number(cls.department_id) !== req.user!.department_id) throw badRequest('You may only replace students in your department.');
 
   let csvRows: string[][];
   try {
@@ -185,18 +230,20 @@ peopleRouter.post('/students/import-csv', requireRole('admin'), studentCsvUpload
     'SELECT roll_no FROM students WHERE upper(roll_no)=ANY($1::text[]) AND NOT (class_id=$2 AND is_demo)', [rolls, classId],
   );
   if (collisions.length) throw conflict(`Roll number ${collisions[0].roll_no} already exists.`);
-  const demoCount = await one<{ count: number }>('SELECT count(*)::int AS count FROM students WHERE class_id=$1 AND is_demo=TRUE', [classId]);
+  const existingCount = await one<{ count: number }>('SELECT count(*)::int AS count FROM students WHERE class_id=$1', [classId]);
 
   await tx(async t => {
-    await t.q('DELETE FROM students WHERE class_id=$1 AND is_demo=TRUE', [classId]);
+    // Replacement is atomic: a valid CSV becomes the class roster, including
+    // removing prior dummy rows or no-longer-listed real students.
+    await t.q('DELETE FROM students WHERE class_id=$1', [classId]);
     for (const student of students) {
       await t.q(`INSERT INTO students (roll_no,full_name,email,phone,department_id,class_id,semester,section,guardian_name,guardian_phone,is_demo)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,FALSE)`,
       [student.roll_no,student.full_name,student.email||null,student.phone||null,cls.department_id,classId,cls.semester,cls.section,student.guardian_name||null,student.guardian_phone||null]);
     }
   });
-  await audit({ actorUserId: req.user!.id, action: 'student.import', entity: 'classes', entityId: classId, after: { imported: students.length, replaced_demo: Number(demoCount?.count ?? 0) }, req });
-  res.status(201).json({ imported: students.length, replaced_demo: Number(demoCount?.count ?? 0) });
+  await audit({ actorUserId: req.user!.id, action: 'student.import', entity: 'classes', entityId: classId, after: { imported: students.length, replaced: Number(existingCount?.count ?? 0) }, req });
+  res.status(201).json({ imported: students.length, replaced: Number(existingCount?.count ?? 0) });
 }));
 
 /* --------------------------------- Staff -------------------------------- */
@@ -290,6 +337,14 @@ peopleRouter.patch(
 );
 
 /* --------------------------------- Users -------------------------------- */
+
+peopleRouter.get('/teachers', requireRole('admin', 'hod'), ah(async (req, res) => {
+  const dept = req.user!.role === 'admin' ? (req.query.department_id ? Number(req.query.department_id) : null) : req.user!.department_id;
+  const teachers = await q<{ id: number; full_name: string; department_id: number | null }>(
+    "SELECT id, full_name, department_id FROM users WHERE role='teacher' AND status='active' AND ($1::int IS NULL OR department_id=$1) ORDER BY full_name", [dept],
+  );
+  res.json({ users: teachers });
+}));
 
 peopleRouter.get(
   '/users',

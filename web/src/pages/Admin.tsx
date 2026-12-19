@@ -1,7 +1,40 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, toast, useOnce } from '../lib/api';
 import { EmptyState, ErrorBox, Spinner, StatusPill } from '../components/ui';
 import { PageHeader } from '../components/AppShell';
+
+const authHeaders = () => ({});
+
+function parseStudentCsv(text: string) {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter(line => line.trim());
+  if (lines.length < 2) throw new Error('CSV needs a header and at least one student row.');
+  const parseRow = (line: string) => {
+    const cells: string[] = [];
+    let value = '', quoted = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"' && quoted && line[i + 1] === '"') { value += '"'; i++; }
+      else if (ch === '"') quoted = !quoted;
+      else if (ch === ',' && !quoted) { cells.push(value.trim()); value = ''; }
+      else value += ch;
+    }
+    cells.push(value.trim());
+    return cells;
+  };
+  const headers = parseRow(lines[0]).map(h => h.trim().toLowerCase().replace(/[\s-]+/g, '_'));
+  const index = (names: string[]) => headers.findIndex(h => names.includes(h));
+  const roll = index(['roll_no', 'roll', 'usn', 'student_id']);
+  const name = index(['full_name', 'name', 'student_name']);
+  if (roll < 0 || name < 0) throw new Error('CSV must include roll_no (or roll/USN) and full_name (or name) columns.');
+  const optional = { email: index(['email']), phone: index(['phone', 'mobile']), guardian_name: index(['guardian_name', 'parent_name']), guardian_phone: index(['guardian_phone', 'parent_phone']) };
+  return lines.slice(1).map((line, rowNo) => {
+    const cells = parseRow(line);
+    const val = (i: number) => i < 0 ? '' : cells[i] ?? '';
+    const record = { roll_no: val(roll), full_name: val(name), email: val(optional.email), phone: val(optional.phone), guardian_name: val(optional.guardian_name), guardian_phone: val(optional.guardian_phone) };
+    if (!record.roll_no || !record.full_name) throw new Error(`Row ${rowNo + 2} needs both roll number and name.`);
+    return record;
+  });
+}
 
 type Tab = 'departments' | 'classes' | 'subjects' | 'users' | 'students' | 'staff' | 'assignments';
 
@@ -353,11 +386,11 @@ function Students() {
     if (!file || !classId) return;
     try {
       setUploading(true);
-      const form = new FormData();
-      form.set('class_id', classId);
-      form.set('file', file);
-      const result = await api<{ imported: number; replaced_demo: number }>('/people/students/import-csv', { method: 'POST', body: form });
-      toast.success(`${result.imported} students imported; ${result.replaced_demo} demo students replaced.`);
+      // Validate early for a clearer message; the server is the source of truth.
+      parseStudentCsv(await file.text());
+      const form = new FormData(); form.append('class_id', classId); form.append('file', file);
+      const result = await api<{ imported: number; replaced: number }>('/people/students/import-csv', { method: 'POST', body: form });
+      toast.success(`${result.imported} students imported. ${result.replaced} previous roster row(s) were replaced.`);
       list.reload();
     } catch (err) { toast.error(err instanceof Error ? err.message : 'Could not import this CSV.'); }
     finally { setUploading(false); }
@@ -365,9 +398,9 @@ function Students() {
   return (
     <div className="space-y-3">
       <div className="card flex flex-wrap items-center gap-2 p-4">
-        <div className="min-w-[220px] flex-1"><h2 className="font-semibold">Import student CSV</h2><p className="muted text-xs">Required columns: roll_no, full_name. Optional: email, phone, guardian_name, guardian_phone. Imports replace demo students in the selected class.</p><a className="mt-1 inline-block text-xs font-medium text-cyan-700 hover:underline" href="data:text/csv;charset=utf-8,roll_no%2Cfull_name%2Cemail%2Cphone%2Cguardian_name%2Cguardian_phone%0A" download="students-template.csv">Download CSV template</a></div>
+        <div className="min-w-[220px] flex-1"><h2 className="font-semibold">Replace student roster from CSV</h2><p className="muted text-xs">Required columns: roll_no, full_name. Optional: email, phone, guardian_name, guardian_phone. The selected class roster is replaced atomically.</p></div>
         <select className="input max-w-xs" value={classId} onChange={e => setClassId(e.target.value)} aria-label="Class for student import"><option value="">Choose class</option>{(classes.data?.classes ?? []).map(c => <option key={c.id} value={c.id}>{c.name} • Sec {c.section} • Sem {c.semester} • {c.academic_year}{c.cycle !== 'standard' ? ` • ${c.cycle} cycle` : ''}</option>)}</select>
-        <label className={`btn-primary cursor-pointer ${!classId || uploading ? 'pointer-events-none opacity-50' : ''}`}> {uploading ? 'Importing…' : 'Upload CSV'}<input className="sr-only" type="file" accept=".csv,text/csv" disabled={!classId || uploading} onChange={e => { void importCsv(e.target.files?.[0]); e.currentTarget.value = ''; }} /></label>
+        <label className={`btn-primary cursor-pointer ${!classId || uploading ? 'pointer-events-none opacity-50' : ''}`}> {uploading ? 'Importing…' : 'Choose CSV'}<input className="sr-only" type="file" accept=".csv,text/csv" disabled={!classId || uploading} onChange={e => { void importCsv(e.target.files?.[0]); e.currentTarget.value = ''; }} /></label>
       </div>
       <input className="input max-w-sm" placeholder="Search students" value={search} onChange={(e) => setSearch(e.target.value)} aria-label="Search students" />
       <div className="card overflow-hidden">
@@ -406,7 +439,16 @@ function Students() {
 
 function Staff() {
   const list = useOnce(() => api<{ staff: Array<Record<string, string | number | boolean | null>> }>('/people/staff'));
+  const depts = useOnce(() => api<{ departments: Array<{ id: number; code: string }> }>('/departments'));
+  const [departmentId, setDepartmentId] = useState('');
+  const [uploading, setUploading] = useState(false);
+  async function importCsv(file?: File) {
+    if (!file || !departmentId) return;
+    try { setUploading(true); const form = new FormData(); form.append('department_id', departmentId); form.append('file', file); const r = await api<{ imported: number; replaced: number }>('/people/staff/import-csv', { method: 'POST', body: form }); toast.success(`${r.imported} staff imported; ${r.replaced} prior active row(s) replaced.`); list.reload(); }
+    catch (e) { toast.error(e instanceof Error ? e.message : 'Could not replace staff roster.'); } finally { setUploading(false); }
+  }
   return (
+    <div className="space-y-3"><div className="card flex flex-wrap items-center gap-2 p-4"><div className="min-w-[220px] flex-1"><h2 className="font-semibold">Replace staff roster from CSV</h2><p className="text-xs muted">Required: staff_code, full_name, designation. Optional: email, phone, employment_type (teaching/non_teaching).</p></div><select className="input max-w-xs" value={departmentId} onChange={e => setDepartmentId(e.target.value)}><option value="">Choose department</option>{(depts.data?.departments ?? []).map(d => <option key={d.id} value={d.id}>{d.code}</option>)}</select><label className={`btn-primary cursor-pointer ${!departmentId || uploading ? 'pointer-events-none opacity-50' : ''}`}>{uploading ? 'Importing…' : 'Choose CSV'}<input className="sr-only" type="file" accept=".csv,text/csv" onChange={e => { void importCsv(e.target.files?.[0]); e.currentTarget.value=''; }} /></label></div>
     <div className="card overflow-hidden">
       {list.loading ? <Spinner /> : (
         <div className="table-wrap">
@@ -436,7 +478,7 @@ function Staff() {
           </table>
         </div>
       )}
-    </div>
+    </div></div>
   );
 }
 
@@ -522,6 +564,74 @@ function Assignments() {
           </div>
         )}
       </div>
+    </div>
+  );
+}
+// CSV Upload Section (show for admin + hod)
+function CsvImportSection({ departmentId }: { departmentId: number }) {
+  const [classes, setClasses] = useState<any[]>([]);
+  const [selectedClass, setSelectedClass] = useState('');
+  const [result, setResult] = useState<any>(null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    fetch(`/api/classes?department_id=${departmentId}`, { headers: authHeaders() })
+      .then(r => r.json())
+      .then(setClasses)
+      .catch(() => {});
+  }, [departmentId]);
+
+  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !selectedClass) return;
+    setLoading(true);
+    setResult(null);
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('class_id', selectedClass);
+    try {
+      const res = await fetch('/api/people/students/import-csv', {
+        method: 'POST',
+        headers: { /* cookie auth, no content-type */ },
+        credentials: 'include',
+        body: formData,
+      });
+      setResult(await res.json());
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="border rounded-lg p-4 mb-6">
+      <h3 className="font-semibold mb-2">Import Students (CSV)</h3>
+      <p className="text-sm text-gray-500 mb-3">
+        CSV columns: <code>usn, full_name, email, phone</code> (header row required). Replaces demo data in selected class.
+      </p>
+      <div className="flex gap-3 items-end">
+        <div>
+          <label className="text-sm block mb-1">Class</label>
+          <select value={selectedClass} onChange={e => setSelectedClass(e.target.value)} className="border rounded px-2 py-1">
+            <option value="">Select class…</option>
+            {classes.map(c => <option key={c.id} value={c.id}>{c.name} ({c.section})</option>)}
+          </select>
+        </div>
+        <div>
+          <label className="text-sm block mb-1">CSV File</label>
+          <input type="file" accept=".csv" onChange={handleUpload} disabled={loading || !selectedClass} />
+        </div>
+      </div>
+      {loading && <p className="text-sm mt-2">Importing…</p>}
+      {result && (
+        <div className="mt-2 text-sm">
+          <p className="text-green-600">Imported {result.imported} students.</p>
+          {result.errors?.length > 0 && (
+            <ul className="text-red-500 list-disc ml-4">
+              {result.errors.slice(0, 5).map((e: string, i: number) => <li key={i}>{e}</li>)}
+            </ul>
+          )}
+        </div>
+      )}
     </div>
   );
 }

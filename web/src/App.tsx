@@ -11,6 +11,7 @@ import { ReportsPage } from './pages/Reports';
 import { CorrectionsPage } from './pages/Corrections';
 import { MyAttendancePage } from './pages/MyAttendance';
 import { AdminPage } from './pages/Admin';
+import { AcademicPage } from './pages/Academic';
 import { SmsPage, AuditPage } from './pages/Sms';
 
 function Blocked({ message }: { message: string }) {
@@ -94,6 +95,10 @@ function Shell() {
               <MyAttendancePage />
             </Guard>
           }
+        />
+        <Route
+          path="/academic"
+          element={<Guard roles={['admin', 'hod']}><AcademicPage /></Guard>}
         />
         <Route
           path="/admin"

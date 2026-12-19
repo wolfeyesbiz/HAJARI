@@ -11,6 +11,7 @@ interface NavItem {
 }
 
 const NAV: NavItem[] = [
+  { to: '/academic', label: 'Academic setup', icon: 'A', roles: ['admin', 'hod'] },
   { to: '/', label: 'Dashboard', icon: '▦', roles: ['admin', 'hod', 'teacher', 'student', 'staff'] },
   { to: '/attendance/student', label: 'Student attendance', icon: '✓', roles: ['admin', 'hod', 'teacher'] },
   { to: '/attendance/staff', label: 'Staff attendance', icon: '☰', roles: ['admin', 'hod'] },

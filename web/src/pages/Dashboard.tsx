@@ -1,4 +1,5 @@
 import { Link } from 'react-router-dom';
+import { useMemo, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -65,7 +66,22 @@ function Stat({ label, value, hint, tone = 'navy' }: { label: string; value: str
 
 export function DashboardPage() {
   const { me } = useAuth();
-  const { data, loading, error, reload } = useOnce(() => api<Dash>('/dashboard'));
+  const [departmentId, setDepartmentId] = useState('');
+  const [classId, setClassId] = useState('');
+  const [subjectId, setSubjectId] = useState('');
+  const filters = new URLSearchParams();
+  if (departmentId) filters.set('department_id', departmentId);
+  if (classId) filters.set('class_id', classId);
+  if (subjectId) filters.set('subject_id', subjectId);
+  const query = filters.toString();
+  const { data, loading, error, reload } = useOnce(() => api<Dash>(`/dashboard${query ? `?${query}` : ''}`), [query]);
+  const catalog = useOnce(() => Promise.all([
+    api<{ departments: Array<{ id: number; code: string }> }>('/departments'),
+    api<{ classes: Array<{ id: number; name: string; section: string; semester: number; department_id: number }> }>('/classes'),
+    api<{ subjects: Array<{ id: number; code: string; name: string; department_id: number }> }>('/subjects'),
+  ]));
+  const classes = useMemo(() => (catalog.data?.[1].classes ?? []).filter(c => !departmentId || String(c.department_id) === departmentId), [catalog.data, departmentId]);
+  const subjects = useMemo(() => (catalog.data?.[2].subjects ?? []).filter(s => !departmentId || String(s.department_id) === departmentId), [catalog.data, departmentId]);
 
   if (loading) return <Spinner label="Loading dashboard…" />;
   if (error) return <ErrorBox message={error} onRetry={reload} />;
@@ -195,6 +211,15 @@ export function DashboardPage() {
         <Stat label="Students absent" value={ds.student_absent ?? 0} tone="red" hint="today" />
         <Stat label="Staff present" value={ds.staff_present ?? 0} tone="green" hint={`${ds.staff_absent ?? 0} absent`} />
         <Stat label="Attendance %" value={`${attendancePct}%`} tone={attendancePct >= 75 ? 'cyan' : 'amber'} hint="students today" />
+      </div>
+
+      <div className="card mt-4 p-4">
+        <div className="flex flex-wrap items-end gap-3">
+          <div><label className="mb-1 block text-xs font-medium muted">Department</label><select className="input min-w-40" value={departmentId} disabled={me?.user.role !== 'admin'} onChange={(e) => { setDepartmentId(e.target.value); setClassId(''); setSubjectId(''); }}><option value="">{me?.user.role === 'admin' ? 'All departments' : me?.user.department_code ?? 'Your department'}</option>{(catalog.data?.[0].departments ?? []).map(d => <option key={d.id} value={d.id}>{d.code}</option>)}</select></div>
+          <div><label className="mb-1 block text-xs font-medium muted">Year / class</label><select className="input min-w-48" value={classId} onChange={(e) => setClassId(e.target.value)}><option value="">All years & classes</option>{classes.map(c => <option key={c.id} value={c.id}>Year {Math.ceil(c.semester / 2)} · {c.name} {c.section}</option>)}</select></div>
+          <div><label className="mb-1 block text-xs font-medium muted">Subject</label><select className="input min-w-48" value={subjectId} onChange={(e) => setSubjectId(e.target.value)}><option value="">All subjects</option>{subjects.map(s => <option key={s.id} value={s.id}>{s.code} · {s.name}</option>)}</select></div>
+          <p className="pb-2 text-xs muted">Attendance, lowest-attendance students and graphs update with these selections.</p>
+        </div>
       </div>
 
       <div className="mt-4 grid gap-4 lg:grid-cols-3">

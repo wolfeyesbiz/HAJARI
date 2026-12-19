@@ -4,6 +4,22 @@ import { SCHEMA_V1 } from './schema.js';
 const MIGRATIONS: { version: number; name: string; sql: string }[] = [
   { version: 1, name: 'initial_schema', sql: SCHEMA_V1 },
   { version: 2, name: 'class_cycles', sql: "ALTER TABLE classes ADD COLUMN IF NOT EXISTS cycle TEXT NOT NULL DEFAULT 'standard' CHECK (cycle IN ('standard','chemistry','physics'));" },
+  { version: 3, name: 'timetables', sql: `
+    CREATE TABLE IF NOT EXISTS timetable_entries (
+      id SERIAL PRIMARY KEY,
+      department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+      class_id INTEGER NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+      subject_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      teacher_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      weekday INTEGER NOT NULL CHECK (weekday BETWEEN 1 AND 6),
+      period_no INTEGER NOT NULL REFERENCES periods(period_no),
+      academic_year TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      UNIQUE (class_id, weekday, period_no, academic_year)
+    );
+    CREATE INDEX IF NOT EXISTS idx_timetable_class_year ON timetable_entries(class_id, academic_year);
+  ` },
 ];
 
 export async function migrate(): Promise<{ applied: number[] }> {
